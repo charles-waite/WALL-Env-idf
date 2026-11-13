@@ -21,3 +21,4 @@ main_prev/
 reference/Commissioning failure*
 sdkconfig
 sdkconfig.old
+/hardware/
