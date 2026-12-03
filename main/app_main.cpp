@@ -87,8 +87,6 @@ enum class decom_state_t : uint8_t {
     kRebootScheduled,
 };
 
-static decom_state_t s_decom_state = decom_state_t::kIdle;
-
 static const char *decom_state_str(decom_state_t state)
 {
     switch (state) {
@@ -109,9 +107,8 @@ static const char *decom_state_str(decom_state_t state)
     }
 }
 
-static void set_decom_state(decom_state_t next, const char *reason)
+static void log_decom_state(decom_state_t next, const char *reason)
 {
-    s_decom_state = next;
     ESP_LOGI(TAG, "decom: state=%s (%s)", decom_state_str(next), reason ? reason : "n/a");
 }
 
@@ -384,12 +381,12 @@ static void schedule_decommission()
     chip::DeviceLayer::SystemLayer().ScheduleLambda([]() {
         auto &fabric_table = chip::Server::GetInstance().GetFabricTable();
         const uint8_t before = fabric_table.FabricCount();
-        set_decom_state(decom_state_t::kAccepted, "command accepted on CHIP thread");
+        log_decom_state(decom_state_t::kAccepted, "command accepted on CHIP thread");
         if (before == 0) {
             ESP_LOGI(TAG, "decom: no fabrics to remove");
             s_decom_in_progress = false;
             s_reboot_after_decom = false;
-            set_decom_state(decom_state_t::kIdle, "no fabrics");
+            log_decom_state(decom_state_t::kIdle, "no fabrics");
             return;
         }
 
@@ -397,7 +394,7 @@ static void schedule_decommission()
         s_decom_in_progress = true;
         s_reboot_after_decom = true;
         fabric_table.DeleteAllFabrics();
-        set_decom_state(decom_state_t::kDeleteRequested, "DeleteAllFabrics issued");
+        log_decom_state(decom_state_t::kDeleteRequested, "DeleteAllFabrics issued");
         ESP_LOGI(TAG, "decom: removal requested, remaining fabrics now %u", fabric_table.FabricCount());
     });
 }
@@ -710,17 +707,17 @@ static void app_event_cb(const ChipDeviceEvent *event, intptr_t arg)
         if (s_decom_in_progress) {
             auto &fabric_table = chip::Server::GetInstance().GetFabricTable();
             ESP_LOGI(TAG, "decom: fabric removed event, remaining fabrics=%u", fabric_table.FabricCount());
-            set_decom_state(decom_state_t::kFabricEvent, "fabric removed event");
+            log_decom_state(decom_state_t::kFabricEvent, "fabric removed event");
         }
         open_commissioning_window_if_necessary();
         push_commissioning_qr_to_oled();
         update_oled_commissioning_state();
         if (s_reboot_after_decom && chip::Server::GetInstance().GetFabricTable().FabricCount() == 0) {
-            set_decom_state(decom_state_t::kServicesReset, "all fabrics removed");
+            log_decom_state(decom_state_t::kServicesReset, "all fabrics removed");
             reset_discovery_after_decommission();
             s_decom_in_progress = false;
             s_reboot_after_decom = false;
-            set_decom_state(decom_state_t::kRebootScheduled, "reboot in 1200 ms");
+            log_decom_state(decom_state_t::kRebootScheduled, "reboot in 1200 ms");
             chip::DeviceLayer::SystemLayer().StartTimer(chip::System::Clock::Milliseconds32(1200),
                                                         decommission_reboot_timer_cb, nullptr);
         }

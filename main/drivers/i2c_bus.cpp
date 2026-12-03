@@ -14,7 +14,7 @@ static const char * TAG = "i2c_bus";
 
 static i2c_master_bus_handle_t s_bus = nullptr;
 
-esp_err_t i2c_bus_init()
+static esp_err_t i2c_bus_init()
 {
     if (s_bus) {
         return ESP_OK;
@@ -35,11 +35,6 @@ esp_err_t i2c_bus_init()
     }
 
     return ESP_OK;
-}
-
-i2c_master_bus_handle_t i2c_bus_get()
-{
-    return s_bus;
 }
 
 esp_err_t i2c_bus_add_device(uint8_t addr, i2c_master_dev_handle_t *out_dev)
