@@ -66,7 +66,6 @@ static bool s_bitmap_alternation_enabled = CONFIG_WALL_ENV_OLED_BITMAP_ALTERNATE
 static size_t s_selected_bitmap_index = 0;
 static int64_t s_runtime_cycle_start_us = -1;
 static char s_qr_code[128] = {0};
-static char s_manual_code[32] = {0};
 static constexpr int64_t kBitmapPhaseUs = static_cast<int64_t>(CONFIG_WALL_ENV_OLED_KIRBY_SECONDS) * 1000LL * 1000LL;
 static constexpr int64_t kSensorPhaseUs = static_cast<int64_t>(CONFIG_WALL_ENV_OLED_SENSOR_SECONDS) * 1000LL * 1000LL;
 static constexpr int64_t kRuntimeCycleUs = kBitmapPhaseUs + kSensorPhaseUs;
@@ -933,15 +932,11 @@ esp_err_t oled_sh1106_start()
     return ok == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
-void oled_sh1106_set_commissioning_codes(const char *qr_code, const char *manual_code)
+void oled_sh1106_set_commissioning_qr(const char *qr_code)
 {
     s_qr_code[0] = '\0';
-    s_manual_code[0] = '\0';
     if (qr_code) {
         strncpy(s_qr_code, qr_code, sizeof(s_qr_code) - 1);
-    }
-    if (manual_code) {
-        strncpy(s_manual_code, manual_code, sizeof(s_manual_code) - 1);
     }
 }
 
@@ -1002,10 +997,9 @@ esp_err_t oled_sh1106_start()
     return ESP_OK;
 }
 
-void oled_sh1106_set_commissioning_codes(const char *qr_code, const char *manual_code)
+void oled_sh1106_set_commissioning_qr(const char *qr_code)
 {
     (void) qr_code;
-    (void) manual_code;
 }
 
 void oled_sh1106_set_commissioning_active(bool active)

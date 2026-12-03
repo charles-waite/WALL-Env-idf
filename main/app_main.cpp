@@ -679,27 +679,18 @@ static void update_oled_commissioning_state()
     oled_sh1106_set_commissioning_active(is_uncommissioned);
 }
 
-static void push_commissioning_codes_to_oled()
+static void push_commissioning_qr_to_oled()
 {
     char qr_buf[128] = {0};
-    char manual_buf[32] = {0};
     chip::MutableCharSpan qr_span(qr_buf);
-    chip::MutableCharSpan manual_span(manual_buf);
 
     CHIP_ERROR qr_err = GetQRCode(qr_span, chip::RendezvousInformationFlags(chip::RendezvousInformationFlag::kBLE));
-    CHIP_ERROR man_err =
-        GetManualPairingCode(manual_span, chip::RendezvousInformationFlags(chip::RendezvousInformationFlag::kBLE));
 
     if (qr_err != CHIP_NO_ERROR) {
         ESP_LOGW(TAG, "Failed to generate QR payload for OLED, err=%" CHIP_ERROR_FORMAT, qr_err.Format());
         qr_buf[0] = '\0';
     }
-    if (man_err != CHIP_NO_ERROR) {
-        ESP_LOGW(TAG, "Failed to generate manual code for OLED, err=%" CHIP_ERROR_FORMAT, man_err.Format());
-        manual_buf[0] = '\0';
-    }
-
-    oled_sh1106_set_commissioning_codes(qr_buf, manual_buf);
+    oled_sh1106_set_commissioning_qr(qr_buf);
 }
 
 static void app_event_cb(const ChipDeviceEvent *event, intptr_t arg)
@@ -722,7 +713,7 @@ static void app_event_cb(const ChipDeviceEvent *event, intptr_t arg)
             set_decom_state(decom_state_t::kFabricEvent, "fabric removed event");
         }
         open_commissioning_window_if_necessary();
-        push_commissioning_codes_to_oled();
+        push_commissioning_qr_to_oled();
         update_oled_commissioning_state();
         if (s_reboot_after_decom && chip::Server::GetInstance().GetFabricTable().FabricCount() == 0) {
             set_decom_state(decom_state_t::kServicesReset, "all fabrics removed");
@@ -912,7 +903,7 @@ extern "C" void app_main()
     // Print commissioning codes on every boot to simplify bring-up/testing.
     ESP_LOGI(TAG, "Matter commissioning codes:");
     PrintOnboardingCodes(chip::RendezvousInformationFlags(chip::RendezvousInformationFlag::kBLE));
-    push_commissioning_codes_to_oled();
+    push_commissioning_qr_to_oled();
     update_oled_commissioning_state();
 
     // Start BSEC2 processing loop (updates split sensor endpoints).
