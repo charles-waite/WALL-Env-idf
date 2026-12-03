@@ -123,10 +123,4 @@ menu "Example Configuration"
         help
             Local-time hour when OLED turns back on after quiet-hours.
 
-    config PIR_DATA_PIN
-        int "PIR Data Pin"
-        default 7
-        help
-            Default PIR Data Pin
-
 endmenu
