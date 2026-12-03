@@ -70,7 +70,6 @@ typedef struct {
 static bsec_latest_t s_latest;
 static portMUX_TYPE s_latest_mux = portMUX_INITIALIZER_UNLOCKED;
 
-static constexpr float kDefaultTempOffsetC = CONFIG_WALL_ENV_BSEC_TEMP_OFFSET_CENTI / 100.0f;
 
 typedef struct {
     const char *name;
@@ -82,8 +81,9 @@ static constexpr temp_profile_t kTempProfiles[] = {
     {.name = "v2", .temp_offset_c = 5.0f},
 };
 
-static const temp_profile_t *s_active_temp_profile = &kTempProfiles[1]; // v2 default
-static float s_active_temp_offset_c = kDefaultTempOffsetC;
+static constexpr const temp_profile_t &kDefaultTempProfile = kTempProfiles[1]; // v2
+static const temp_profile_t *s_active_temp_profile = &kDefaultTempProfile;
+static float s_active_temp_offset_c = kDefaultTempProfile.temp_offset_c;
 static bool s_active_temp_is_custom = false;
 static bool s_pending_temp_offset_apply = false;
 static bool s_temp_profile_loaded_from_nvs = false;
@@ -170,15 +170,7 @@ static void save_temp_profile_nvs()
 static void load_temp_profile_nvs()
 {
     s_temp_profile_loaded_from_nvs = false;
-    const temp_profile_t *fallback = find_temp_profile("v2");
-    if (fallback) {
-        s_active_temp_profile = fallback;
-        s_active_temp_offset_c = fallback->temp_offset_c;
-        s_active_temp_is_custom = false;
-    } else {
-        s_active_temp_offset_c = kDefaultTempOffsetC;
-        s_active_temp_is_custom = false;
-    }
+    set_active_temp_profile(&kDefaultTempProfile);
 
     nvs_handle_t nvs = 0;
     esp_err_t err = nvs_open(kNvsNamespace, NVS_READWRITE, &nvs);
