@@ -3,9 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OTA_TOOL="${ROOT_DIR}/managed_components/espressif__esp_matter/connectedhomeip/connectedhomeip/src/app/ota_image_tool.py"
-SLOT_SIZE=$((0x1E0000))
 MIN_FREE_PERCENT=10
-VID_HEX="0xFFF1"
 CD_VERSION_NUMBER=1
 DEFAULT_MIN_APPLICABLE_VERSION=10300
 
@@ -95,13 +93,11 @@ done
 case "${board}" in
     xiao)
         build_cmd=("${ROOT_DIR}/tools/build.sh")
-        build_dir="${ROOT_DIR}/builds/xiao_esp32c6"
-        pid_hex="0x8000"
+        build_dir="${IDF_BUILD_DIR:-${ROOT_DIR}/builds/xiao_esp32c6}"
         ;;
     supermini)
         build_cmd=("${ROOT_DIR}/tools/build-supermini.sh")
-        build_dir="${ROOT_DIR}/builds/supermini_esp32c6"
-        pid_hex="0x8001"
+        build_dir="${IDF_BUILD_DIR:-${ROOT_DIR}/builds/supermini_esp32c6}"
         ;;
     *)
         echo "Unsupported board '${board}', expected xiao or supermini" >&2
@@ -150,7 +146,7 @@ ota_dir="${build_dir}/ota"
 ota_image="${ota_dir}/wall_env_${board}_${version}.ota"
 ota_json="${ota_dir}/wall_env_${board}_${version}.json"
 
-"${build_cmd[@]}"
+IDF_BUILD_DIR="${build_dir}" "${build_cmd[@]}"
 
 if [[ ! -f "${app_bin}" ]]; then
     echo "Missing app binary: ${app_bin}" >&2
@@ -214,14 +210,19 @@ if [[ "${project_version_number}" != "${version_number}" ]]; then
     exit 4
 fi
 
+release_fields="$(python3 "${ROOT_DIR}/tools/release_metadata.py" ota "${build_dir}")"
+read -r vid_decimal pid_decimal slot_size <<< "${release_fields}"
+vid_hex="$(printf '0x%04X' "${vid_decimal}")"
+pid_hex="$(printf '0x%04X' "${pid_decimal}")"
+
 app_size="$(file_size "${app_bin}")"
-min_free_bytes=$((SLOT_SIZE * MIN_FREE_PERCENT / 100))
-max_allowed=$((SLOT_SIZE - min_free_bytes))
-free_bytes=$((SLOT_SIZE - app_size))
+min_free_bytes=$((slot_size * MIN_FREE_PERCENT / 100))
+max_allowed=$((slot_size - min_free_bytes))
+free_bytes=$((slot_size - app_size))
 
 if (( app_size > max_allowed )); then
     echo "App binary is too large for OTA margin:" >&2
-    echo "  app=${app_size} bytes slot=${SLOT_SIZE} bytes free=${free_bytes} bytes required_free=${min_free_bytes} bytes" >&2
+    echo "  app=${app_size} bytes slot=${slot_size} bytes free=${free_bytes} bytes required_free=${min_free_bytes} bytes" >&2
     exit 4
 fi
 
@@ -229,7 +230,7 @@ mkdir -p "${ota_dir}"
 
 ota_args=(
     create
-    -v "${VID_HEX}"
+    -v "${vid_hex}"
     -p "${pid_hex}"
     -vn "${version_number}"
     -vs "${version}"
@@ -249,8 +250,6 @@ ota_size="$(file_size "${ota_image}")"
 ota_checksum="$(sha256_base64 "${ota_image}")"
 min_applicable="${min_version}"
 max_applicable="${max_version:-$((version_number - 1))}"
-vid_decimal="$((VID_HEX))"
-pid_decimal="$((pid_hex))"
 
 python3 - "${ota_json}" <<PY
 import json
@@ -285,12 +284,12 @@ echo "OTA image:"
 python3 "${OTA_TOOL}" show "${ota_image}"
 echo
 echo "Board: ${board}"
-echo "VID: ${VID_HEX}"
+echo "VID: ${vid_hex}"
 echo "PID: ${pid_hex}"
 echo "SoftwareVersion: ${version_number}"
 echo "SoftwareVersionString: ${version}"
 echo "App size: ${app_size} bytes"
 echo "OTA slot free: ${free_bytes} bytes"
-echo "OTA slot free percent: $((free_bytes * 100 / SLOT_SIZE))%"
+echo "OTA slot free percent: $((free_bytes * 100 / slot_size))%"
 echo "Output: ${ota_image}"
 echo "Matter Server metadata: ${ota_json}"

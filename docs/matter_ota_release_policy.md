@@ -133,10 +133,10 @@ Never serve cross-PID images or equal/lower-version images.
 images. It must:
 
 - Build the selected board profile.
-- Verify the app image fits in the `0x1E0000` OTA slot with at least 10% free.
+- Verify the app image leaves at least 10% free in both OTA slots in the built partition table.
 - Wrap the app binary with a Matter OTA image header.
 - Generate the `python-matter-server` local-update JSON.
-- Set VID/PID according to the board target.
+- Set VID/PID from the selected board build's generated configuration.
 - Set `softwareVersion`, `softwareVersionString`, `otaFileSize`,
   `otaChecksum`, and applicability range from the generated artifacts.
 - Read package version from `CMakeLists.txt` (`PROJECT_VER` and
