@@ -8,6 +8,7 @@
 
 #include "oled_sh1106.h"
 #include "OLEDDisplayFonts.h"
+#include "oled_cache.h"
 #include "qrcode.h"
 #if __has_include("kirby.h")
 #include "kirby.h"
@@ -32,8 +33,6 @@
 #include "drivers/bsec2_app.h"
 #include "drivers/i2c_bus.h"
 
-static const char *TAG = "oled";
-
 #ifndef CONFIG_WALL_ENV_OLED_ENABLE
 #define CONFIG_WALL_ENV_OLED_ENABLE 0
 #endif
@@ -43,6 +42,8 @@ static const char *TAG = "oled";
 #endif
 
 #if CONFIG_WALL_ENV_OLED_ENABLE
+
+static const char *TAG = "oled";
 
 static constexpr uint8_t kI2cCtrlCmd = 0x00;
 static constexpr uint8_t kI2cCtrlData = 0x40;
@@ -66,6 +67,8 @@ static bool s_bitmap_alternation_enabled = CONFIG_WALL_ENV_OLED_BITMAP_ALTERNATE
 static size_t s_selected_bitmap_index = 0;
 static int64_t s_runtime_cycle_start_us = -1;
 static char s_qr_code[128] = {0};
+static uint32_t s_qr_revision = 0;
+static portMUX_TYPE s_qr_mux = portMUX_INITIALIZER_UNLOCKED;
 static constexpr int64_t kBitmapPhaseUs = static_cast<int64_t>(CONFIG_WALL_ENV_OLED_KIRBY_SECONDS) * 1000LL * 1000LL;
 static constexpr int64_t kSensorPhaseUs = static_cast<int64_t>(CONFIG_WALL_ENV_OLED_SENSOR_SECONDS) * 1000LL * 1000LL;
 static constexpr int64_t kRuntimeCycleUs = kBitmapPhaseUs + kSensorPhaseUs;
@@ -569,12 +572,18 @@ static void maybe_update_day_night_contrast()
         return;
     }
 
-    int sunrise_min = 0;
-    int sunset_min = 0;
     const int tz_min = get_timezone_offset_minutes(now, local_tm);
-    if (!get_sunrise_sunset_minutes(local_tm, tz_min, &sunrise_min, &sunset_min)) {
+    static SolarScheduleCache solar_schedule;
+    const SunTimes *times = solar_schedule.get(
+        {local_tm.tm_year, local_tm.tm_yday, tz_min},
+        [&](SunTimes &out) {
+            return get_sunrise_sunset_minutes(local_tm, tz_min, &out.sunrise_min, &out.sunset_min);
+        });
+    if (!times) {
         return;
     }
+    const int sunrise_min = times->sunrise_min;
+    const int sunset_min = times->sunset_min;
 
     const int now_min = local_tm.tm_hour * 60 + local_tm.tm_min;
     const bool should_dim = (now_min < sunrise_min) || (now_min >= sunset_min);
@@ -773,12 +782,9 @@ static bool try_build_qr(QRCode *qr, uint8_t *buffer, size_t buffer_len, const c
     return false;
 }
 
-static void draw_commissioning_screen()
+static void draw_commissioning_screen(const char *qr_text)
 {
     fb_clear();
-
-    char qr_text[sizeof(s_qr_code)] = {0};
-    strncpy(qr_text, s_qr_code, sizeof(qr_text) - 1);
 
     if (qr_text[0] == '\0') {
         fb_draw_text(0, 0, "No QR payload", 1);
@@ -835,7 +841,7 @@ static void fb_draw_bitmap_mono_lsb(int x, int y, int w, int h, const uint8_t *b
     }
 }
 
-static void draw_bitmap_screen()
+static void draw_bitmap_screen(size_t index)
 {
     fb_clear();
     if (kBitmapCatalogCount == 0) {
@@ -843,10 +849,7 @@ static void draw_bitmap_screen()
         return;
     }
 
-    if (s_selected_bitmap_index >= kBitmapCatalogCount) {
-        s_selected_bitmap_index = 0;
-    }
-    const oled_bitmap_t &bitmap = kBitmapCatalog[s_selected_bitmap_index];
+    const oled_bitmap_t &bitmap = kBitmapCatalog[index < kBitmapCatalogCount ? index : 0];
     const int x0 = std::max(0, (kWidth - bitmap.width) / 2);
     const int y0 = std::max(0, (kHeight - bitmap.height) / 2);
     fb_draw_bitmap_mono_lsb(x0, y0, bitmap.width, bitmap.height, bitmap.bits, bitmap.len);
@@ -880,6 +883,7 @@ static void oled_task(void *arg)
 
     // This timer controls only the QR page, not the Matter commissioning window.
     int64_t uncommissioned_since_us = -1;
+    OledFrameCache frames;
     while (true) {
         const int64_t now_us = esp_timer_get_time();
         if (s_commissioning_active) {
@@ -892,31 +896,42 @@ static void oled_task(void *arg)
         maybe_update_display_off_hours();
         maybe_update_day_night_contrast();
         if (s_display_on) {
+            OledPage page = OledPage::Readings;
+            uint32_t content = 0;
+            char qr_text[sizeof(s_qr_code)];
             if (s_commissioning_active) {
                 s_runtime_cycle_start_us = -1;
                 if (now_us - uncommissioned_since_us < kCommissioningQrUs) {
-                    draw_commissioning_screen();
-                } else {
-                    // Standalone mode always shows readings, even if rotation is enabled.
-                    draw_runtime_screen();
+                    page = OledPage::CommissioningQr;
+                    portENTER_CRITICAL(&s_qr_mux);
+                    memcpy(qr_text, s_qr_code, sizeof(qr_text));
+                    content = s_qr_revision;
+                    portEXIT_CRITICAL(&s_qr_mux);
                 }
+            } else if (!s_bitmap_alternation_enabled || kBitmapCatalogCount == 0) {
+                s_runtime_cycle_start_us = -1;
             } else {
-                if (!s_bitmap_alternation_enabled || kBitmapCatalogCount == 0) {
-                    s_runtime_cycle_start_us = -1;
-                    draw_runtime_screen();
-                } else {
-                    if (s_runtime_cycle_start_us < 0) {
-                        s_runtime_cycle_start_us = now_us;
-                    }
-                    const int64_t elapsed_us = (now_us - s_runtime_cycle_start_us) % kRuntimeCycleUs;
-                    if (elapsed_us < kBitmapPhaseUs) {
-                        draw_bitmap_screen();
-                    } else {
-                        draw_runtime_screen();
-                    }
+                if (s_runtime_cycle_start_us < 0) {
+                    s_runtime_cycle_start_us = now_us;
+                }
+                const int64_t elapsed_us = (now_us - s_runtime_cycle_start_us) % kRuntimeCycleUs;
+                if (elapsed_us < kBitmapPhaseUs) {
+                    page = OledPage::Bitmap;
+                    content = s_selected_bitmap_index;
                 }
             }
-            (void) flush_fb();
+            if (frames.needs_refresh(page, content)) {
+                if (page == OledPage::CommissioningQr) {
+                    draw_commissioning_screen(qr_text);
+                } else if (page == OledPage::Bitmap) {
+                    draw_bitmap_screen(content);
+                } else {
+                    draw_runtime_screen();
+                }
+                frames.record_transfer(page, content, flush_fb() == ESP_OK);
+            }
+        } else {
+            frames.invalidate();
         }
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
@@ -934,10 +949,14 @@ esp_err_t oled_sh1106_start()
 
 void oled_sh1106_set_commissioning_qr(const char *qr_code)
 {
-    s_qr_code[0] = '\0';
-    if (qr_code) {
-        strncpy(s_qr_code, qr_code, sizeof(s_qr_code) - 1);
+    const char *text = qr_code ? qr_code : "";
+    constexpr size_t max_chars = sizeof(s_qr_code) - 1;
+    portENTER_CRITICAL(&s_qr_mux);
+    if (strncmp(text, s_qr_code, max_chars) != 0) {
+        strncpy(s_qr_code, text, max_chars);
+        ++s_qr_revision;
     }
+    portEXIT_CRITICAL(&s_qr_mux);
 }
 
 void oled_sh1106_set_commissioning_active(bool active)
