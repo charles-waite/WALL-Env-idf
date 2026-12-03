@@ -23,6 +23,7 @@
 #include <bsec2.h>
 
 #include "drivers/i2c_bus.h"
+#include "publish_gate.h"
 #include "drivers/bsec2_app.h"
 #include "drivers/bsec2_configs.h"
 
@@ -69,11 +70,6 @@ typedef struct {
 static bsec_latest_t s_latest;
 static portMUX_TYPE s_latest_mux = portMUX_INITIALIZER_UNLOCKED;
 
-static constexpr int64_t kMinPublishIntervalMs = 30000;
-static constexpr int16_t kTempDeltaCenti = 10;       // 0.10 C
-static constexpr uint16_t kHumidityDeltaCenti = 50;  // 0.50 %
-static constexpr float kCo2DeltaPpm = 10.0f;         // 10 ppm
-static constexpr float kTvocDeltaPpm = 0.05f;        // 0.05 ppm
 static constexpr float kDefaultTempOffsetC = CONFIG_WALL_ENV_BSEC_TEMP_OFFSET_CENTI / 100.0f;
 
 typedef struct {
@@ -92,22 +88,11 @@ static bool s_active_temp_is_custom = false;
 static bool s_pending_temp_offset_apply = false;
 static bool s_temp_profile_loaded_from_nvs = false;
 
-typedef struct {
-    bool valid = false;
-    int64_t last_ms = 0;
-} publish_gate_t;
-
-static publish_gate_t s_temp_gate;
-static publish_gate_t s_humidity_gate;
-static publish_gate_t s_air_quality_gate;
-static publish_gate_t s_co2_gate;
-static publish_gate_t s_tvoc_gate;
-
-static int16_t s_last_temp_c_x100 = 0;
-static uint16_t s_last_humidity_x100 = 0;
-static uint8_t s_last_air_quality_enum = 0xFF;
-static float s_last_co2_ppm = 0;
-static float s_last_tvoc_ppm = 0;
+static PublishGate s_temp_gate;
+static PublishGate s_humidity_gate;
+static PublishGate s_air_quality_gate;
+static PublishGate s_co2_gate;
+static PublishGate s_tvoc_gate;
 
 static const temp_profile_t *find_temp_profile(const char *name)
 {
@@ -276,23 +261,6 @@ static unsigned long bsec_millis()
     return static_cast<unsigned long>(esp_timer_get_time() / 1000ULL);
 }
 
-static bool publish_gate_allows(publish_gate_t &gate, bool changed)
-{
-    const int64_t now_ms = esp_timer_get_time() / 1000;
-    if (!gate.valid) {
-        gate.valid = true;
-        gate.last_ms = now_ms;
-        return true;
-    }
-    if ((now_ms - gate.last_ms) < kMinPublishIntervalMs) {
-        return false;
-    }
-    gate.last_ms = now_ms;
-    // After interval expires, publish latest value even if unchanged to keep subscriptions fresh.
-    (void) changed;
-    return true;
-}
-
 static void delay_us(uint32_t period_us, void *intf_ptr)
 {
     (void) intf_ptr;
@@ -352,11 +320,9 @@ static int8_t i2c_read(uint8_t reg_addr, uint8_t *reg_data, uint32_t length, voi
 static void update_temperature(float temp_c)
 {
     const int16_t temp_c_x100 = static_cast<int16_t>(temp_c * 100.0f);
-    const bool changed = !s_temp_gate.valid || (std::abs(temp_c_x100 - s_last_temp_c_x100) >= kTempDeltaCenti);
-    if (!publish_gate_allows(s_temp_gate, changed)) {
+    if (!s_temp_gate.allow(esp_timer_get_time() / 1000)) {
         return;
     }
-    s_last_temp_c_x100 = temp_c_x100;
 
     chip::DeviceLayer::SystemLayer().ScheduleLambda([temp_c_x100]() {
         esp_matter_attr_val_t val = esp_matter_nullable_int16(temp_c_x100);
@@ -371,12 +337,9 @@ static void update_temperature(float temp_c)
 static void update_humidity(float humidity_pct)
 {
     const uint16_t humidity_x100 = static_cast<uint16_t>(humidity_pct * 100.0f);
-    const bool changed = !s_humidity_gate.valid ||
-                         (std::abs((int) humidity_x100 - (int) s_last_humidity_x100) >= kHumidityDeltaCenti);
-    if (!publish_gate_allows(s_humidity_gate, changed)) {
+    if (!s_humidity_gate.allow(esp_timer_get_time() / 1000)) {
         return;
     }
-    s_last_humidity_x100 = humidity_x100;
 
     chip::DeviceLayer::SystemLayer().ScheduleLambda([humidity_x100]() {
         esp_matter_attr_val_t val = esp_matter_nullable_uint16(humidity_x100);
@@ -419,11 +382,9 @@ static void update_air_quality(float static_iaq, uint8_t accuracy)
     s_last_iaq_accuracy = accuracy;
     const uint8_t aq_enum = (accuracy >= 1) ? map_iaq_to_enum(static_iaq)
                                             : chip::to_underlying(AirQuality::AirQualityEnum::kUnknown);
-    const bool changed = !s_air_quality_gate.valid || (aq_enum != s_last_air_quality_enum);
-    if (!publish_gate_allows(s_air_quality_gate, changed)) {
+    if (!s_air_quality_gate.allow(esp_timer_get_time() / 1000)) {
         return;
     }
-    s_last_air_quality_enum = aq_enum;
 
     chip::DeviceLayer::SystemLayer().ScheduleLambda([aq_enum]() {
         esp_matter_attr_val_t val = esp_matter_enum8(aq_enum);
@@ -455,11 +416,9 @@ static void update_co2(float co2_ppm, uint8_t accuracy)
         return;
     }
 
-    const bool changed = !s_co2_gate.valid || (std::fabs(co2_ppm - s_last_co2_ppm) >= kCo2DeltaPpm);
-    if (!publish_gate_allows(s_co2_gate, changed)) {
+    if (!s_co2_gate.allow(esp_timer_get_time() / 1000)) {
         return;
     }
-    s_last_co2_ppm = co2_ppm;
 
     chip::DeviceLayer::SystemLayer().ScheduleLambda([co2_ppm]() {
         esp_matter_attr_val_t val = esp_matter_nullable_float(co2_ppm);
@@ -490,11 +449,9 @@ static void update_tvoc(float tvoc_ppm, uint8_t accuracy)
         return;
     }
 
-    const bool changed = !s_tvoc_gate.valid || (std::fabs(tvoc_ppm - s_last_tvoc_ppm) >= kTvocDeltaPpm);
-    if (!publish_gate_allows(s_tvoc_gate, changed)) {
+    if (!s_tvoc_gate.allow(esp_timer_get_time() / 1000)) {
         return;
     }
-    s_last_tvoc_ppm = tvoc_ppm;
 
     chip::DeviceLayer::SystemLayer().ScheduleLambda([tvoc_ppm]() {
         esp_matter_attr_val_t val = esp_matter_nullable_float(tvoc_ppm);
