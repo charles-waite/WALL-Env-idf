@@ -9,7 +9,7 @@ This repository is a rewrite of the earlier [Arduino/ESP-IDF WALL-Env firmware](
 
 ## 📦 Overview
 
-WALL-Env measures indoor environmental conditions using a Bosch BME680 with Bosch's BSEC2 library calculating accurate sensor data. The device publishes temperature, relative humidity, air quality, CO2 equivalent, and TVOC through Matter over Thread.
+WALL-Env measures indoor environmental conditions using a Bosch BME680 with Bosch's BSEC2 library calculating accurate sensor data. The device publishes temperature, relative humidity, atmospheric pressure, air quality, CO2 equivalent, and TVOC through Matter over Thread.
 
 Optional support for a 1.3" SH1106 OLED connected via I2C shows commissioning and local status. When the device is uncommissioned, the OLED displays the Matter QR code for 60 seconds after the boot splash, then shows standalone sensor readings without a clock or date. No controller or network is required for local readings.
 
@@ -24,7 +24,7 @@ The firmware is Thread-only. BLE is used for Matter commissioning using an iPhon
 | **Seeed Studio XIAO ESP32-C6** | Primary board target. Uses 4 MB flash and default XIAO-style I2C pins. |
 | *OR* | | 
 | **Generic ESP32-C6 Supermini** | Secondary board profile with separate I2C pins and Product ID. |
-| **Bosch BME680** | Environmental sensor used with BSEC2 for compensated temperature, humidity, s-IAQ, eCO2, and bVOC/TVOC. Connected over I2C at `0x77`. |
+| **Bosch BME680** | Environmental sensor used with BSEC2 for compensated temperature, humidity, atmospheric pressure, s-IAQ, eCO2, and bVOC/TVOC. Connected over I2C at `0x77`. |
 | **Optional: 1.3" OLED display"** | Local display connected over I2C at `0x3C`. Current driver assumes a 128x64 panel with a 2-pixel SH1106 column offset. |
 | **Standard Apple 5w USB charger** | Designed for always-on USB power. The firmware configures the node as Thread router-capable. |
 
@@ -156,6 +156,9 @@ The active runtime sensor endpoint layout is:
 | `1` | Temperature Sensor | Temperature Measurement. |
 | `2` | Humidity Sensor | Relative Humidity Measurement. |
 | `3` | Air Quality Sensor | Air Quality, Carbon Dioxide Concentration Measurement, TVOC Concentration Measurement. |
+| `4` | Pressure Sensor | Pressure Measurement (local atmospheric pressure in 0.1 kPa increments). |
+
+All sensor endpoints are created before commissioning. Air Quality starts at `Unknown` while BSEC calibrates. To allow Home Assistant to discover the gas sensors on its first interview, the device starts with temporary values of 500 ppm eCO2 and 0 ppm TVOC. Each placeholder is replaced by that sensor's first reading at BSEC accuracy 1 or higher. Pressure reports from the first valid BME680 sample independently of gas calibration. Which readings appear in the app depends on the Matter controller.
 
 ZAP artifacts live in `wall_env.zap` and `main/zap-generated/`. Runtime code still creates the sensor endpoints explicitly where that has produced the best controller behavior, especially in Apple Home and Home Assistant.
 

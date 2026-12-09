@@ -18,6 +18,7 @@ typedef struct {
     uint16_t air_quality_endpoint = 0;
     uint16_t co2_endpoint = 0;
     uint16_t tvoc_endpoint = 0;
+    uint16_t pressure_endpoint = 0;
 } bsec2_app_config_t;
 
 typedef struct {

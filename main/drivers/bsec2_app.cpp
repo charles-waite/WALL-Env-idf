@@ -59,6 +59,7 @@ typedef struct {
     bool have_tvoc = false;
     float temp_c = 0;
     float humidity_pct = 0;
+    float pressure_hpa = 0;
     float static_iaq = 0;
     float co2_ppm = 0;
     float tvoc_ppm = 0;
@@ -93,6 +94,7 @@ static PublishGate s_humidity_gate;
 static PublishGate s_air_quality_gate;
 static PublishGate s_co2_gate;
 static PublishGate s_tvoc_gate;
+static PublishGate s_pressure_gate;
 
 static const temp_profile_t *find_temp_profile(const char *name)
 {
@@ -343,6 +345,29 @@ static void update_humidity(float humidity_pct)
     });
 }
 
+static void update_pressure(float pressure_hpa)
+{
+    if (s_cfg.pressure_endpoint == 0 || !std::isfinite(pressure_hpa) ||
+        pressure_hpa < 300.0f || pressure_hpa > 1100.0f) {
+        return;
+    }
+    if (!s_pressure_gate.allow(esp_timer_get_time() / 1000)) {
+        return;
+    }
+
+    // The bundled BSEC wrapper converts pressure to hPa before processing.
+    // One hPa is one Matter Pressure Measurement increment (0.1 kPa).
+    const int16_t pressure_kpa_x10 = static_cast<int16_t>(std::lround(pressure_hpa));
+    chip::DeviceLayer::SystemLayer().ScheduleLambda([pressure_kpa_x10]() {
+        esp_matter_attr_val_t val = esp_matter_nullable_int16(pressure_kpa_x10);
+        esp_err_t err = attribute::update(s_cfg.pressure_endpoint, PressureMeasurement::Id,
+                                          PressureMeasurement::Attributes::MeasuredValue::Id, &val);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Pressure update failed: %d", err);
+        }
+    });
+}
+
 static uint8_t map_iaq_to_enum(float iaq)
 {
     using AirQualityEnum = AirQuality::AirQualityEnum;
@@ -388,69 +413,33 @@ static void update_air_quality(float static_iaq, uint8_t accuracy)
     });
 }
 
-static void update_co2(float co2_ppm, uint8_t accuracy)
+template <chip::ClusterId ClusterId, chip::AttributeId MeasuredValueId>
+static void update_gas_concentration(uint16_t endpoint, float ppm, uint8_t accuracy, PublishGate &gate)
 {
-    if (s_cfg.co2_endpoint == 0) {
+    if (endpoint == 0) {
         return;
     }
 
-    // Per Bosch behavior, eCO2 often stays pinned near 500 ppm until IAQ/eCO2 accuracy improves.
-    // Publish NULL during warmup so controllers don't treat the placeholder as a valid measurement.
-    if (accuracy < 1) {
-        chip::DeviceLayer::SystemLayer().ScheduleLambda([]() {
-            esp_matter_attr_val_t val = esp_matter_nullable_float(nullable<float>());
-            esp_err_t err = attribute::update(s_cfg.co2_endpoint, CarbonDioxideConcentrationMeasurement::Id,
-                                              CarbonDioxideConcentrationMeasurement::Attributes::MeasuredValue::Id, &val);
-            if (err != ESP_OK) {
-                ESP_LOGW(TAG, "CO2 warmup update failed: %d", err);
-            }
-        });
+    const bool reading_valid = accuracy >= 1 && std::isfinite(ppm) && ppm >= 0.0f;
+    if (reading_valid && !gate.allow(esp_timer_get_time() / 1000)) {
         return;
     }
 
-    if (!s_co2_gate.allow(esp_timer_get_time() / 1000)) {
-        return;
-    }
-
-    chip::DeviceLayer::SystemLayer().ScheduleLambda([co2_ppm]() {
-        esp_matter_attr_val_t val = esp_matter_nullable_float(co2_ppm);
-        esp_err_t err = attribute::update(s_cfg.co2_endpoint, CarbonDioxideConcentrationMeasurement::Id,
-                                          CarbonDioxideConcentrationMeasurement::Attributes::MeasuredValue::Id, &val);
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "CO2 update failed: %d", err);
+    chip::DeviceLayer::SystemLayer().ScheduleLambda([ppm, endpoint, reading_valid]() {
+        // Keep the startup placeholder until the first accepted sample for this cluster.
+        // If accuracy drops after that, invalidate the reading as before.
+        static bool published_reading = false;
+        if (!reading_valid && !published_reading) {
+            return;
         }
-    });
-}
 
-static void update_tvoc(float tvoc_ppm, uint8_t accuracy)
-{
-    if (s_cfg.tvoc_endpoint == 0) {
-        return;
-    }
-
-    // Keep TVOC null until BSEC has at least low confidence.
-    if (accuracy < 1) {
-        chip::DeviceLayer::SystemLayer().ScheduleLambda([]() {
-            esp_matter_attr_val_t val = esp_matter_nullable_float(nullable<float>());
-            esp_err_t err = attribute::update(s_cfg.tvoc_endpoint, TotalVolatileOrganicCompoundsConcentrationMeasurement::Id,
-                                              TotalVolatileOrganicCompoundsConcentrationMeasurement::Attributes::MeasuredValue::Id, &val);
-            if (err != ESP_OK) {
-                ESP_LOGW(TAG, "TVOC warmup update failed: %d", err);
-            }
-        });
-        return;
-    }
-
-    if (!s_tvoc_gate.allow(esp_timer_get_time() / 1000)) {
-        return;
-    }
-
-    chip::DeviceLayer::SystemLayer().ScheduleLambda([tvoc_ppm]() {
-        esp_matter_attr_val_t val = esp_matter_nullable_float(tvoc_ppm);
-        esp_err_t err = attribute::update(s_cfg.tvoc_endpoint, TotalVolatileOrganicCompoundsConcentrationMeasurement::Id,
-                                          TotalVolatileOrganicCompoundsConcentrationMeasurement::Attributes::MeasuredValue::Id, &val);
+        auto val = esp_matter_nullable_float(reading_valid ? nullable<float>(ppm) : nullable<float>());
+        esp_err_t err = attribute::update(endpoint, ClusterId, MeasuredValueId, &val);
         if (err != ESP_OK) {
-            ESP_LOGW(TAG, "TVOC update failed: %d", err);
+            ESP_LOGW(TAG, "Concentration update failed for cluster 0x%04lx: %d",
+                     static_cast<unsigned long>(ClusterId), err);
+        } else {
+            published_reading = reading_valid;
         }
     });
 }
@@ -477,6 +466,12 @@ static void bsec_callback(const bme68xData data, const bsecOutputs outputs, cons
             portEXIT_CRITICAL(&s_latest_mux);
             update_humidity(out.signal);
             break;
+        case BSEC_OUTPUT_RAW_PRESSURE:
+            portENTER_CRITICAL(&s_latest_mux);
+            s_latest.pressure_hpa = out.signal;
+            portEXIT_CRITICAL(&s_latest_mux);
+            update_pressure(out.signal);
+            break;
         case BSEC_OUTPUT_STATIC_IAQ:
             portENTER_CRITICAL(&s_latest_mux);
             s_latest.have_iaq = true;
@@ -491,7 +486,9 @@ static void bsec_callback(const bme68xData data, const bsecOutputs outputs, cons
             s_latest.co2_accuracy = out.accuracy;
             s_latest.co2_ppm = out.signal;
             portEXIT_CRITICAL(&s_latest_mux);
-            update_co2(out.signal, out.accuracy);
+            update_gas_concentration<CarbonDioxideConcentrationMeasurement::Id,
+                                     CarbonDioxideConcentrationMeasurement::Attributes::MeasuredValue::Id>(
+                s_cfg.co2_endpoint, out.signal, out.accuracy, s_co2_gate);
             break;
         case BSEC_OUTPUT_BREATH_VOC_EQUIVALENT:
             portENTER_CRITICAL(&s_latest_mux);
@@ -499,7 +496,9 @@ static void bsec_callback(const bme68xData data, const bsecOutputs outputs, cons
             s_latest.tvoc_accuracy = out.accuracy;
             s_latest.tvoc_ppm = out.signal;
             portEXIT_CRITICAL(&s_latest_mux);
-            update_tvoc(out.signal, out.accuracy);
+            update_gas_concentration<TotalVolatileOrganicCompoundsConcentrationMeasurement::Id,
+                                     TotalVolatileOrganicCompoundsConcentrationMeasurement::Attributes::MeasuredValue::Id>(
+                s_cfg.tvoc_endpoint, out.signal, out.accuracy, s_tvoc_gate);
             break;
         default:
             break;
@@ -514,8 +513,8 @@ static void bsec_callback(const bme68xData data, const bsecOutputs outputs, cons
         const bsec_latest_t latest = s_latest;
         portEXIT_CRITICAL(&s_latest_mux);
         const float temp_f = (latest.temp_c * 9.0f / 5.0f) + 32.0f;
-        ESP_LOGI(TAG, "BSEC: T=%.2fF RH=%.2f%% IAQ=%.1f(acc=%u) CO2=%.0fppm TVOC=%.2fppm",
-                 temp_f, latest.humidity_pct,
+        ESP_LOGI(TAG, "BSEC: T=%.2fF RH=%.2f%% P=%.1fhPa IAQ=%.1f(acc=%u) CO2=%.0fppm TVOC=%.2fppm",
+                 temp_f, latest.humidity_pct, latest.pressure_hpa,
                  latest.static_iaq, latest.iaq_accuracy, latest.co2_ppm, latest.tvoc_ppm);
     }
 }
@@ -653,6 +652,7 @@ esp_err_t bsec2_app_start(const bsec2_app_config_t *config)
         BSEC_OUTPUT_BREATH_VOC_EQUIVALENT,
         BSEC_OUTPUT_SENSOR_HEAT_COMPENSATED_TEMPERATURE,
         BSEC_OUTPUT_SENSOR_HEAT_COMPENSATED_HUMIDITY,
+        BSEC_OUTPUT_RAW_PRESSURE,
     };
     if (!s_bsec.updateSubscription(sensor_list, ARRAY_LEN(sensor_list), BSEC_SAMPLE_RATE_LP)) {
         ESP_LOGE(TAG, "BSEC updateSubscription failed (status=%d)", static_cast<int>(s_bsec.status));

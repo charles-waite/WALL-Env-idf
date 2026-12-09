@@ -824,7 +824,9 @@ extern "C" void app_main()
 
     esp_matter::cluster_t *aq_cluster = esp_matter::cluster::create(aq_ep, chip::app::Clusters::AirQuality::Id, esp_matter::CLUSTER_FLAG_SERVER);
     ABORT_APP_ON_FAILURE(aq_cluster != nullptr, ESP_LOGE(TAG, "Failed to create AirQuality cluster"));
-    ABORT_APP_ON_FAILURE(esp_matter::cluster::global::attribute::create_feature_map(aq_cluster, 0) != nullptr,
+    using namespace esp_matter::cluster::air_quality::feature;
+    const uint32_t aq_features = fair::get_id() | moderate::get_id() | very_poor::get_id() | extremely_poor::get_id();
+    ABORT_APP_ON_FAILURE(esp_matter::cluster::global::attribute::create_feature_map(aq_cluster, aq_features) != nullptr,
                          ESP_LOGE(TAG, "Failed to create AirQuality FeatureMap"));
     ABORT_APP_ON_FAILURE(
         esp_matter::attribute::create(
@@ -836,24 +838,35 @@ extern "C" void app_main()
 
     // Add CO2 concentration cluster on the air-quality endpoint.
     esp_matter::cluster::carbon_dioxide_concentration_measurement::config_t co2_cfg;
+    co2_cfg.delegate = nullptr;
     co2_cfg.feature_flags = esp_matter::cluster::carbon_dioxide_concentration_measurement::feature::numeric_measurement::get_id();
+    // Home Assistant skips null measurements on the first interview.
+    co2_cfg.features.numeric_measurement.measured_value = 500.0f; // Startup placeholder in ppm.
     esp_matter::cluster_t *co2_cluster =
         esp_matter::cluster::carbon_dioxide_concentration_measurement::create(aq_ep, &co2_cfg, esp_matter::CLUSTER_FLAG_SERVER);
     ABORT_APP_ON_FAILURE(co2_cluster != nullptr, ESP_LOGE(TAG, "Failed to create CO2 cluster"));
 
     esp_matter::cluster::total_volatile_organic_compounds_concentration_measurement::config_t tvoc_cfg;
+    tvoc_cfg.delegate = nullptr;
     tvoc_cfg.feature_flags = esp_matter::cluster::concentration_measurement::feature::numeric_measurement::get_id();
+    tvoc_cfg.features.numeric_measurement.measured_value = 0.0f; // Startup placeholder in ppm.
     tvoc_cfg.features.numeric_measurement.measurement_unit = 0x00; // ppm
     esp_matter::cluster_t *tvoc_cluster =
         esp_matter::cluster::total_volatile_organic_compounds_concentration_measurement::create(
             aq_ep, &tvoc_cfg, esp_matter::CLUSTER_FLAG_SERVER);
     ABORT_APP_ON_FAILURE(tvoc_cluster != nullptr, ESP_LOGE(TAG, "Failed to create TVOC cluster"));
 
+    // Append pressure after Air Quality to preserve the existing sensor endpoint IDs.
+    esp_matter::endpoint::pressure_sensor::config_t pressure_sensor_cfg;
+    esp_matter::endpoint_t *pressure_ep = esp_matter::endpoint::pressure_sensor::create(node, &pressure_sensor_cfg, 0, nullptr);
+    ABORT_APP_ON_FAILURE(pressure_ep != nullptr, ESP_LOGE(TAG, "Failed to create pressure endpoint"));
+
     const uint16_t temp_endpoint_id = esp_matter::endpoint::get_id(temp_ep);
     const uint16_t humidity_endpoint_id = esp_matter::endpoint::get_id(humidity_ep);
     const uint16_t air_quality_endpoint_id = esp_matter::endpoint::get_id(aq_ep);
-    ESP_LOGI(TAG, "Sensor endpoints: temp=%u humidity=%u aq/co2/tvoc=%u",
-             temp_endpoint_id, humidity_endpoint_id, air_quality_endpoint_id);
+    const uint16_t pressure_endpoint_id = esp_matter::endpoint::get_id(pressure_ep);
+    ESP_LOGI(TAG, "Sensor endpoints: temp=%u humidity=%u aq/co2/tvoc=%u pressure=%u",
+             temp_endpoint_id, humidity_endpoint_id, air_quality_endpoint_id, pressure_endpoint_id);
 
     // Keep Time Sync available on endpoint 0. If ZAP already instantiated this cluster,
     // create() is a no-op and returns the existing instance.
@@ -910,6 +923,7 @@ extern "C" void app_main()
         .air_quality_endpoint = air_quality_endpoint_id,
         .co2_endpoint = air_quality_endpoint_id,
         .tvoc_endpoint = air_quality_endpoint_id,
+        .pressure_endpoint = pressure_endpoint_id,
     };
     err = bsec2_app_start(&bsec_cfg);
     if (err != ESP_OK) {
