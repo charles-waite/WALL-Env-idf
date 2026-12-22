@@ -1,5 +1,21 @@
 menu "Example Configuration"
 
+    config WALL_ENV_TEMPERATURE_SHARING
+        bool "Automatically share Matter temperature readings"
+        default y
+        help
+            Grant authenticated peers read-only access to the Temperature
+            Measurement cluster on each commissioned Matter fabric. Turning
+            this option off removes grants tracked by the firmware.
+
+    config WALL_ENV_DIAGNOSTIC_BUILD
+        bool "WALL-Env diagnostic build"
+        default n
+        select WALL_ENV_TEMPERATURE_SHARING
+        help
+            Always include automatic Matter temperature sharing in diagnostic
+            builds.
+
     config SHTC3_I2C_SDA_PIN
         int "I2C SDA Pin"
         default 22

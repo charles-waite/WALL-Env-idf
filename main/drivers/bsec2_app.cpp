@@ -258,16 +258,17 @@ static unsigned long bsec_millis()
 static void delay_us(uint32_t period_us, void *intf_ptr)
 {
     (void) intf_ptr;
-    // Avoid long busy-wait loops here; they can starve CHIP/OpenThread tasks.
-    // Sleep coarse time via RTOS, then do a short ROM delay for the remainder.
-    const TickType_t whole_ms = pdMS_TO_TICKS(period_us / 1000U);
-    if (whole_ms > 0) {
-        vTaskDelay(whole_ms);
+    constexpr uint32_t kUsPerSecond = 1000000;
+    const uint64_t scaled_ticks = static_cast<uint64_t>(period_us) * configTICK_RATE_HZ;
+    if (scaled_ticks < kUsPerSecond) {
+        esp_rom_delay_us(period_us);
+        return;
     }
-    const uint32_t rem_us = period_us % 1000U;
-    if (rem_us > 0) {
-        esp_rom_delay_us(rem_us);
-    }
+
+    // Sleep for longer waits so CHIP/OpenThread can run. Round up and add a
+    // tick because the first tick can arrive immediately after vTaskDelay().
+    const auto ticks = static_cast<TickType_t>((scaled_ticks + kUsPerSecond - 1) / kUsPerSecond);
+    vTaskDelay(ticks + 1);
 }
 
 static int8_t i2c_write(uint8_t reg_addr, const uint8_t *reg_data, uint32_t length, void *intf_ptr)

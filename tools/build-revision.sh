@@ -26,22 +26,21 @@ choose_revision_timed() {
   local timeout_secs="${BUILD_REVISION_TIMEOUT_SECS:-5}"
   local choice=""
 
-  echo "[build-revision] Select build target:"
-  echo "  A) v2 (default)"
-  echo "  B) v1"
-  echo "  C) both"
-  echo -n "[build-revision] Enter A/B/C within ${timeout_secs}s: "
+  echo "[build-revision] Select build target:" >&2
+  echo "  A) v2 (default)" >&2
+  echo "  B) v1" >&2
+  echo "  C) both" >&2
+  echo -n "[build-revision] Enter A/B/C within ${timeout_secs}s: " >&2
   if ! read -r -t "${timeout_secs}" choice; then
-    echo
-    echo "[build-revision] No selection received. Defaulting to v2."
+    printf '\n[build-revision] No selection received. Defaulting to v2.\n' >&2
     echo "v2"
     return 0
   fi
 
-  case "${choice^^}" in
-    A|"") echo "v2" ;;
-    B) echo "v1" ;;
-    C) echo "--all" ;;
+  case "${choice}" in
+    [Aa]|"") echo "v2" ;;
+    [Bb]) echo "v1" ;;
+    [Cc]) echo "--all" ;;
     *)
       echo "[build-revision] Invalid selection '${choice}'. Defaulting to v2." >&2
       echo "v2"
@@ -61,23 +60,26 @@ build_one() {
 
   local sdk_defaults="sdkconfig.defaults;${overlay}"
   local build_dir="${ROOT_DIR}/builds/revisions/${rev}_esp32c6"
-
-  echo "[build-revision] Building revision '${rev}' with ${overlay}"
-  IDF_BUILD_DIR="${build_dir}" "${ROOT_DIR}/tools/idf.sh" -D SDKCONFIG_DEFAULTS="${sdk_defaults}" set-target esp32c6
-  IDF_BUILD_DIR="${build_dir}" "${ROOT_DIR}/tools/idf.sh" -D SDKCONFIG_DEFAULTS="${sdk_defaults}" build
-
   local out_dir="${ROOT_DIR}/builds/artifacts/${rev}"
+  local sdk_config_args=(-D SDKCONFIG_DEFAULTS="${sdk_defaults}" -D SDKCONFIG="${build_dir}/sdkconfig")
+
+  echo "[build-revision] Building revision '${rev}' with ${sdk_defaults}"
+  IDF_BUILD_DIR="${build_dir}" "${ROOT_DIR}/tools/idf.sh" "${sdk_config_args[@]}" set-target esp32c6
+  IDF_BUILD_DIR="${build_dir}" "${ROOT_DIR}/tools/idf.sh" "${sdk_config_args[@]}" build
+
   mkdir -p "${out_dir}"
   cp "${build_dir}/wall_env_idf.bin" "${out_dir}/wall_env_idf_${rev}.bin"
   cp "${build_dir}/wall_env_idf.elf" "${out_dir}/wall_env_idf_${rev}.elf"
   cp "${build_dir}/partition_table/partition-table.bin" "${out_dir}/partition-table_${rev}.bin"
   cp "${build_dir}/bootloader/bootloader.bin" "${out_dir}/bootloader_${rev}.bin"
+  mkdir -p "${out_dir}/standard"
+  cp "${build_dir}/wall_env_idf.bin" "${out_dir}/standard/wall-env-${rev}-standard.bin"
 
   echo "[build-revision] Artifacts exported to ${out_dir}"
 
   if [[ "${do_flash}" == "true" ]]; then
     echo "[build-revision] Flashing revision '${rev}'"
-    IDF_BUILD_DIR="${build_dir}" "${ROOT_DIR}/tools/idf.sh" -D SDKCONFIG_DEFAULTS="${sdk_defaults}" flash
+    IDF_BUILD_DIR="${build_dir}" "${ROOT_DIR}/tools/idf.sh" "${sdk_config_args[@]}" flash
   fi
 }
 
@@ -88,6 +90,7 @@ for arg in "$@"; do
   case "${arg}" in
     -h|--help) usage; exit 0 ;;
     --flash) flash="true" ;;
+    --mmws-compatible) echo "Matter temperature sharing is now included in the standard build." >&2 ;;
     --all|v1|v2) rev_arg="${arg}" ;;
     *)
       echo "Unknown argument: ${arg}"

@@ -238,6 +238,16 @@ threaddiag
 
 
 
+### Matter temperature sharing
+
+The standard XIAO ESP32-C6 and Supermini firmware enables temperature sharing on every Matter fabric the sensor joins, including fabrics already stored on the device. Authenticated peers on a shared fabric can read or subscribe to the Temperature Measurement cluster. Mini Matter Weather Station can subscribe directly when it shares a fabric with the sensor.
+
+The firmware creates a single `View` entry per fabric, scoped to the temperature endpoint and cluster. A fabric administrator can revoke it. Over USB serial, use `temp_share` to list local fabric indices, vendor IDs, and sharing status. Use `temp_share off <fabric-index>` to remove matching entries, or `temp_share on <fabric-index>` to restore access manually. Revocation survives a reboot. Removing the fabric clears its sharing record.
+
+
+For custom firmware, set `CONFIG_WALL_ENV_TEMPERATURE_SHARING=n` to turn off automatic sharing. When installed with device settings intact, that build removes the grants it can identify as firmware-managed and preserves existing and administrator-managed grants. Diagnostic builds (`CONFIG_WALL_ENV_DIAGNOSTIC_BUILD=y`) always enable automatic sharing.
+
+
 ## 🔄 OTA Update and Release Packaging
 
 The current partition table uses dual OTA slots on 4 MB ESP32-C6 modules and is the same for both the XIAO and generic Supermini Boards: 

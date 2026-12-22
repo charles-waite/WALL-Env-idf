@@ -38,7 +38,10 @@
 #include <esp_matter_cluster.h>
 #include <esp_matter_endpoint.h>
 #include <setup_payload/OnboardingCodesUtil.h>
+#include "temperature_sharing.h"
+
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <inttypes.h>
@@ -61,6 +64,7 @@ static constexpr uint32_t kTimeSyncClusterId = chip::app::Clusters::TimeSynchron
 static constexpr int kResetButtonGpio = CONFIG_WALL_ENV_RESET_BUTTON_GPIO;
 static bool s_reboot_after_decom = false;
 static bool s_decom_in_progress = false;
+static chip::EndpointId s_temperature_endpoint = chip::kInvalidEndpointId;
 
 #if CONFIG_ENABLE_OTA_REQUESTOR
 static chip::DefaultOTARequestor s_ota_requestor;
@@ -407,6 +411,48 @@ static void schedule_factory_reset()
     });
 }
 
+static void schedule_temperature_sharing(const char *args)
+{
+    char action_text[8], fabric_text[8], extra;
+    auto action = TemperatureSharing::Action::Status;
+    chip::FabricIndex fabric = chip::kUndefinedFabricIndex;
+    if (*args != '\0' &&
+        (std::sscanf(args, " %7s %7s %c", action_text, fabric_text, &extra) != 2 ||
+         !TemperatureSharing::ParseChange(action_text, fabric_text, action, fabric))) {
+        ESP_LOGI(TAG, "Use: temp_share | temp_share on <fabric-index> | temp_share off <fabric-index>");
+        return;
+    }
+
+    const auto err = chip::DeviceLayer::SystemLayer().ScheduleLambda([action, fabric]() {
+        auto report = [action](chip::FabricIndex index) {
+            bool enabled;
+            const auto result = TemperatureSharing::Apply(action, index, s_temperature_endpoint, enabled);
+            if (result != CHIP_NO_ERROR) {
+                ESP_LOGW(TAG, "Temperature sharing on fabric %u: %" CHIP_ERROR_FORMAT, unsigned(index), result.Format());
+                return;
+            }
+            ESP_LOGI(TAG, "Temperature sharing on fabric %u: %s", unsigned(index), enabled ? "on" : "off");
+        };
+
+        if (action != TemperatureSharing::Action::Status) {
+            report(fabric);
+            return;
+        }
+        const auto &fabrics = chip::Server::GetInstance().GetFabricTable();
+        if (fabrics.FabricCount() == 0) {
+            ESP_LOGI(TAG, "No commissioned fabrics");
+        }
+        for (const auto &entry : fabrics) {
+            ESP_LOGI(TAG, "Fabric %u vendor ID 0x%04x", unsigned(entry.GetFabricIndex()),
+                     unsigned(entry.GetVendorId()));
+            report(entry.GetFabricIndex());
+        }
+    });
+    if (err != CHIP_NO_ERROR) {
+        ESP_LOGW(TAG, "Unable to schedule temperature sharing: %" CHIP_ERROR_FORMAT, err.Format());
+    }
+}
+
 static void execute_serial_command(const char *cmd)
 {
     if (!cmd || cmd[0] == '\0') {
@@ -423,6 +469,14 @@ static void execute_serial_command(const char *cmd)
 
     if (strcmp(cmd, "factoryreset") == 0 || strcmp(cmd, "reset") == 0) {
         schedule_factory_reset();
+        return;
+    }
+
+    constexpr char sharing_command[] = "temp_share";
+    constexpr size_t sharing_command_length = sizeof(sharing_command) - 1;
+    if (strncmp(cmd, sharing_command, sharing_command_length) == 0 &&
+        (cmd[sharing_command_length] == '\0' || cmd[sharing_command_length] == ' ')) {
+        schedule_temperature_sharing(cmd + sharing_command_length);
         return;
     }
 
@@ -509,7 +563,7 @@ static void execute_serial_command(const char *cmd)
 
     if (strcmp(cmd, "help") == 0) {
         ESP_LOGI(TAG,
-                 "serial commands: decom, decommission, factoryreset, reset, profile, profile v1, profile v2, profile custom <offsetC>, oled, oled alt toggle, oled alt on, oled alt off, oled bitmap <name>, thdiag, threaddiag, help");
+                 "serial commands: decom, decommission, factoryreset, reset, profile, profile v1, profile v2, profile custom <offsetC>, oled, oled alt toggle, oled alt on, oled alt off, oled bitmap <name>, thdiag, threaddiag, temp_share [on|off <fabric-index>], help");
         return;
     }
 
@@ -690,6 +744,15 @@ static void push_commissioning_qr_to_oled()
     oled_sh1106_set_commissioning_qr(qr_buf);
 }
 
+
+#ifdef CONFIG_WALL_ENV_TEMPERATURE_SHARING
+static constexpr bool kAutomaticTemperatureSharing = true;
+#else
+static constexpr bool kAutomaticTemperatureSharing = false;
+#endif
+
+static TemperatureSharing::Profile s_temperature_profile;
+
 static void app_event_cb(const ChipDeviceEvent *event, intptr_t arg)
 {
     switch (event->Type) {
@@ -862,6 +925,7 @@ extern "C" void app_main()
     ABORT_APP_ON_FAILURE(pressure_ep != nullptr, ESP_LOGE(TAG, "Failed to create pressure endpoint"));
 
     const uint16_t temp_endpoint_id = esp_matter::endpoint::get_id(temp_ep);
+    s_temperature_endpoint = temp_endpoint_id;
     const uint16_t humidity_endpoint_id = esp_matter::endpoint::get_id(humidity_ep);
     const uint16_t air_quality_endpoint_id = esp_matter::endpoint::get_id(aq_ep);
     const uint16_t pressure_endpoint_id = esp_matter::endpoint::get_id(pressure_ep);
@@ -889,6 +953,21 @@ extern "C" void app_main()
     /* Matter start */
     err = esp_matter::start(app_event_cb);
     ABORT_APP_ON_FAILURE(err == ESP_OK, ESP_LOGE(TAG, "Failed to start Matter, err:%d", err));
+
+    const auto profile_error = chip::DeviceLayer::SystemLayer().ScheduleLambda([]() {
+        ESP_LOGI(TAG, "Automatic temperature sharing: %s", kAutomaticTemperatureSharing ? "enabled" : "disabled");
+        const auto error = s_temperature_profile.Start(s_temperature_endpoint, kAutomaticTemperatureSharing,
+            [](chip::FabricIndex index, CHIP_ERROR result) {
+                ESP_LOGW(TAG, "Temperature sharing profile, fabric %u: %" CHIP_ERROR_FORMAT,
+                         unsigned(index), result.Format());
+            });
+        if (error != CHIP_NO_ERROR) {
+            ESP_LOGE(TAG, "Could not start temperature sharing profile: %" CHIP_ERROR_FORMAT, error.Format());
+        }
+    });
+    if (profile_error != CHIP_NO_ERROR) {
+        ESP_LOGE(TAG, "Could not start temperature sharing profile: %" CHIP_ERROR_FORMAT, profile_error.Format());
+    }
 
     ABORT_APP_ON_FAILURE(init_ota_requestor(), ESP_LOGE(TAG, "Failed to initialize OTA Requestor"));
     log_ota_partition_state("boot");
