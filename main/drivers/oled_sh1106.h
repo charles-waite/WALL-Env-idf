@@ -11,11 +11,12 @@
 #include <esp_err.h>
 
 // Start an OLED task (SH1106 over I2C) that shows a splash screen, then
-// periodically updates with latest sensor values (if available).
+// periodically updates with latest sensor values (if available). Pass the
+// formatted serial line and keep it valid until the task draws the splash.
 //
 // Safe to call even if OLED isn't present on the bus; errors are logged and
 // the app continues.
-esp_err_t oled_sh1106_start();
+esp_err_t oled_sh1106_start(const char *boot_serial);
 
 // Update the OLED commissioning QR payload. A null or empty string clears it.
 void oled_sh1106_set_commissioning_qr(const char *qr_code);

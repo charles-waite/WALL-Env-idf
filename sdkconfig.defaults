@@ -128,7 +128,7 @@ CONFIG_WALL_ENV_OLED_QUIET_HOUR_END=6
 # Device identity + versioning (derived from main/chip_project_config.h)
 # Software version integer uses SemVer: major*10000 + minor*100 + patch.
 CONFIG_CHIP_PROJECT_CONFIG="main/chip_project_config.h"
-CONFIG_USE_TEST_SERIAL_NUMBER="001"
+CONFIG_USE_TEST_SERIAL_NUMBER=""
 CONFIG_DEVICE_VENDOR_ID=0xFFF1
 CONFIG_DEVICE_PRODUCT_ID=0x8000
 CONFIG_DEFAULT_DEVICE_HARDWARE_VERSION=1

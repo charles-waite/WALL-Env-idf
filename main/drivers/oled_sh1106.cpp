@@ -645,7 +645,7 @@ static void maybe_update_display_off_hours()
     }
 }
 
-static void draw_splash()
+static void draw_splash(const char *boot_serial)
 {
     fb_clear();
 
@@ -658,13 +658,19 @@ static void draw_splash()
     const uint8_t *font2 = ArialMT_Plain_10;
     const int h1 = tp_font_height(font1);
     const int h2 = tp_font_height(font2);
+    // Use the fixed-width 5x7 font so the entire serial fits on one line.
+    constexpr int serial_row_height = 7;
+    constexpr int serial_char_step = 6;
     const int spacing = 2;
-    const int total_h = h1 + spacing + h2 + spacing + h2;
+    const int total_h = h1 + 2 * h2 + serial_row_height + 3 * spacing;
     const int y0 = (kHeight - total_h) / 2;
 
     tp_draw_text_centered(y0, font1, line1);
     tp_draw_text_centered(y0 + h1 + spacing, font2, line2);
     tp_draw_text_centered(y0 + h1 + spacing + h2 + spacing, font2, line3);
+    const int serial_y = y0 + h1 + 2 * h2 + 3 * spacing;
+    const int serial_width = static_cast<int>(strlen(boot_serial)) * serial_char_step;
+    fb_draw_text((kWidth - serial_width) / 2, serial_y, boot_serial, 1);
 }
 
 // Four numeric digits; VOC may also use one decimal point. Round before
@@ -857,8 +863,6 @@ static void draw_bitmap_screen(size_t index)
 
 static void oled_task(void *arg)
 {
-    (void) arg;
-
     esp_err_t err = i2c_bus_add_device(CONFIG_WALL_ENV_OLED_I2C_ADDR, &s_dev);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "OLED I2C device add failed: %d", err);
@@ -873,7 +877,7 @@ static void oled_task(void *arg)
         return;
     }
 
-    draw_splash();
+    draw_splash(static_cast<const char *>(arg));
     (void) flush_fb();
     vTaskDelay(pdMS_TO_TICKS(CONFIG_WALL_ENV_OLED_SPLASH_MS));
 
@@ -937,13 +941,13 @@ static void oled_task(void *arg)
     }
 }
 
-esp_err_t oled_sh1106_start()
+esp_err_t oled_sh1106_start(const char *boot_serial)
 {
     if (s_task) {
         return ESP_OK;
     }
 
-    BaseType_t ok = xTaskCreate(oled_task, "oled", 4096, nullptr, 2, &s_task);
+    BaseType_t ok = xTaskCreate(oled_task, "oled", 4096, const_cast<char *>(boot_serial), 2, &s_task);
     return ok == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
@@ -1011,7 +1015,7 @@ esp_err_t oled_sh1106_select_bitmap(const char *name)
 
 #else
 
-esp_err_t oled_sh1106_start()
+esp_err_t oled_sh1106_start(const char *)
 {
     return ESP_OK;
 }

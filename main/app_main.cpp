@@ -16,14 +16,17 @@
 #include <app/clusters/ota-requestor/OTARequestorInterface.h>
 #include <app-common/zap-generated/ids/Attributes.h>
 #include <app-common/zap-generated/ids/Clusters.h>
+#include <crypto/CHIPCryptoPAL.h>
 #include <lib/core/CHIPError.h>
 #include <platform/ESP32/OTAImageProcessorImpl.h>
+#include <platform/ConfigurationManager.h>
 #include <platform/ConnectivityManager.h>
 #include <platform/ThreadStackManager.h>
 #include <button_gpio.h>
 #include <iot_button.h>
 #include <esp_err.h>
 #include <esp_log.h>
+#include <esp_mac.h>
 #include <esp_ota_ops.h>
 #include <esp_system.h>
 #include <driver/usb_serial_jtag.h>
@@ -335,19 +338,64 @@ static bool confirm_ota_image_if_pending()
 #endif
 }
 
-static void set_basic_information_defaults()
-{
-    // Keep SerialNumber populated for controllers that surface it in "Device info".
-    static constexpr char kDefaultSerial[] = CONFIG_USE_TEST_SERIAL_NUMBER;
-    if (!esp_matter::attribute::get(0, chip::app::Clusters::BasicInformation::Id,
-                                    chip::app::Clusters::BasicInformation::Attributes::SerialNumber::Id)) {
-        ESP_LOGW(TAG, "BasicInformation SerialNumber attribute not present; skipping default serial update");
-        return;
-    }
-    esp_matter_attr_val_t serial_val =
-        esp_matter_char_str(const_cast<char *>(kDefaultSerial), strlen(kDefaultSerial));
-    esp_matter::attribute::update(0, chip::app::Clusters::BasicInformation::Id,
-                                  chip::app::Clusters::BasicInformation::Attributes::SerialNumber::Id, &serial_val);
+static constexpr char kMatterSerialPrefix[] = "WENV-";
+static constexpr size_t kMatterSerialDigits = 5;
+static constexpr size_t kMatterSerialLength = sizeof(kMatterSerialPrefix) - 1 + kMatterSerialDigits;
+static_assert(kMatterSerialLength <= chip::DeviceLayer::ConfigurationManager::kMaxSerialNumberLength);
+
+static bool set_factory_matter_serial(char (&serial)[kMatterSerialLength + 1]) {
+  // ESP32-C6 returns an EUI-64 with MAC_EXT inserted between the factory MAC halves.
+  uint8_t factory_eui[8];
+  const esp_err_t error = esp_efuse_mac_get_default(factory_eui);
+  if (error != ESP_OK) {
+    ESP_LOGE(TAG, "Reading factory MAC for Matter serial failed: %s", esp_err_to_name(error));
+    return false;
+  }
+
+  const uint8_t mac[] = {factory_eui[0], factory_eui[1], factory_eui[2],
+                         factory_eui[5], factory_eui[6], factory_eui[7]};
+  constexpr uint8_t blank_mac[6] = {};
+  constexpr uint8_t erased_mac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+  if (memcmp(mac, blank_mac, sizeof(mac)) == 0 || memcmp(mac, erased_mac, sizeof(mac)) == 0) {
+    ESP_LOGE(TAG, "Factory MAC is blank or erased");
+    return false;
+  }
+
+  // Match the serial derivation shared with TinyENV.
+  char hash_input[sizeof("esp32c6:") + 2 * sizeof(mac)];
+  const int input_length = std::snprintf(hash_input, sizeof(hash_input), "esp32c6:%02X%02X%02X%02X%02X%02X",
+                                         unsigned(mac[0]), unsigned(mac[1]), unsigned(mac[2]),
+                                         unsigned(mac[3]), unsigned(mac[4]), unsigned(mac[5]));
+  if (input_length != static_cast<int>(sizeof(hash_input) - 1)) {
+    ESP_LOGE(TAG, "Formatting factory MAC for Matter serial failed");
+    return false;
+  }
+  uint8_t digest[chip::Crypto::kSHA256_Hash_Length];
+  const auto hash_error = chip::Crypto::Hash_SHA256(reinterpret_cast<const uint8_t *>(hash_input),
+                                                    input_length, digest);
+  if (hash_error != CHIP_NO_ERROR) {
+    ESP_LOGE(TAG, "Hashing factory MAC for Matter serial failed: %" CHIP_ERROR_FORMAT, hash_error.Format());
+    return false;
+  }
+
+  uint64_t value = 0;
+  for (size_t i = 0; i < 8; ++i) {
+    value = (value << 8) | digest[i];
+  }
+  const auto suffix = static_cast<unsigned>(value % 100000);
+  const int serial_length = std::snprintf(serial, sizeof(serial), "%s%05u", kMatterSerialPrefix, suffix);
+  if (serial_length != static_cast<int>(kMatterSerialLength)) {
+    ESP_LOGE(TAG, "Formatting factory Matter serial failed");
+    return false;
+  }
+
+  // Basic Information reads this key through the DeviceInstanceInfoProvider.
+  const auto store_error = chip::DeviceLayer::ConfigurationMgr().StoreSerialNumber(serial, kMatterSerialLength);
+  if (store_error != CHIP_NO_ERROR) {
+    ESP_LOGE(TAG, "Storing factory Matter serial failed: %" CHIP_ERROR_FORMAT, store_error.Format());
+    return false;
+  }
+  return true;
 }
 
 static void normalize_serial_command(char *cmd)
@@ -846,6 +894,12 @@ extern "C" void app_main()
         nvs_err = nvs_flash_init();
     }
     ABORT_APP_ON_FAILURE(nvs_err == ESP_OK, ESP_LOGE(TAG, "Failed to initialize NVS, err:%d", nvs_err));
+    char matter_serial[kMatterSerialLength + 1];
+    ABORT_APP_ON_FAILURE(set_factory_matter_serial(matter_serial),
+                         ESP_LOGE(TAG, "Matter startup stopped because a per-unit serial is unavailable"));
+    static char boot_serial_line[sizeof("Serial #: ") + kMatterSerialLength];
+    std::snprintf(boot_serial_line, sizeof(boot_serial_line), "Serial #: %s", matter_serial);
+    ESP_LOGI(TAG, "%s", boot_serial_line);
 
     // Keep monitor output readable: suppress per-attribute value dumps from esp-matter.
     esp_log_level_set("esp_matter_attribute", ESP_LOG_WARN);
@@ -855,7 +909,7 @@ extern "C" void app_main()
     ABORT_APP_ON_FAILURE(ESP_OK == err, ESP_LOGE(TAG, "Failed to initialize reset button, err:%d", err));
 
     // Optional OLED splash/status task (does not abort app on failure).
-    (void) oled_sh1106_start();
+    (void) oled_sh1106_start(boot_serial_line);
 
     /* Create a Matter node (Root Node device type on endpoint 0 is added automatically) */
     esp_matter::node::config_t node_config;
@@ -972,7 +1026,6 @@ extern "C" void app_main()
     ABORT_APP_ON_FAILURE(init_ota_requestor(), ESP_LOGE(TAG, "Failed to initialize OTA Requestor"));
     log_ota_partition_state("boot");
 
-    set_basic_information_defaults();
     log_boot_commissioning_state();
 
 #if CHIP_DEVICE_CONFIG_ENABLE_THREAD
