@@ -170,6 +170,10 @@ The firmware prints onboarding QR and manual pairing codes on every boot. If an 
 
 Matter Time Synchronization is enabled and will allow the device to set an accurate time using your Matter controller. Time sync can take quite a while to activate cold boot or recommissioning, so the OLED treats unverified time values as unsynced until it confirms a successful time sync has occurred.
 
+WALL-Env grants authenticated peers on each shared Matter fabric read access to its Time Synchronization cluster (`0x0038`, endpoint `0`). The firmware installs the grant on existing and newly joined fabrics when an ACL slot is available. A fabric administrator can revoke the grant, and revocation persists across reboots.
+
+To use WALL-Env as a trusted time source, a commissioner or fabric administrator invokes `SetTrustedTimeSource` on a compatible receiving device with WALL-Env's node ID on that fabric and endpoint `0`. That device can then read `UTCTime` and `Granularity` directly from WALL-Env. The Thread router role only provides network transport. WALL-Env needs valid time of its own before it can serve a usable timestamp, including after a cold boot.
+
 OLED behavior:
 
 - Boot splash for `CONFIG_WALL_ENV_OLED_SPLASH_MS` milliseconds, with a centered third line showing the built firmware version as `vX.Y.Z`.

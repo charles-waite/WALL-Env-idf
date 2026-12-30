@@ -41,7 +41,8 @@
 #include <esp_matter_cluster.h>
 #include <esp_matter_endpoint.h>
 #include <setup_payload/OnboardingCodesUtil.h>
-#include "temperature_sharing.h"
+#include <app-common/zap-generated/ids/Clusters.h>
+#include "fabric_sharing.h"
 
 #include <cctype>
 #include <cstdio>
@@ -63,7 +64,9 @@
 #include <drivers/oled_sh1106.h>
 
 static const char *TAG = "app_main";
-static constexpr uint32_t kTimeSyncClusterId = chip::app::Clusters::TimeSynchronization::Id;
+static constexpr chip::EndpointId kTimeSyncEndpoint = 0;
+static constexpr chip::ClusterId kTimeSyncClusterId = chip::app::Clusters::TimeSynchronization::Id;
+static constexpr chip::ClusterId kTemperatureClusterId = chip::app::Clusters::TemperatureMeasurement::Id;
 static constexpr int kResetButtonGpio = CONFIG_WALL_ENV_RESET_BUTTON_GPIO;
 static bool s_reboot_after_decom = false;
 static bool s_decom_in_progress = false;
@@ -224,7 +227,7 @@ static bool init_time_sync_cluster(esp_matter::node_t *node)
     if (!node) {
         return false;
     }
-    esp_matter::endpoint_t *root = esp_matter::endpoint::get(node, 0);
+    esp_matter::endpoint_t *root = esp_matter::endpoint::get(node, kTimeSyncEndpoint);
     if (!root) {
         return false;
     }
@@ -462,11 +465,11 @@ static void schedule_factory_reset()
 static void schedule_temperature_sharing(const char *args)
 {
     char action_text[8], fabric_text[8], extra;
-    auto action = TemperatureSharing::Action::Status;
+    auto action = FabricSharing::Action::Status;
     chip::FabricIndex fabric = chip::kUndefinedFabricIndex;
     if (*args != '\0' &&
         (std::sscanf(args, " %7s %7s %c", action_text, fabric_text, &extra) != 2 ||
-         !TemperatureSharing::ParseChange(action_text, fabric_text, action, fabric))) {
+         !FabricSharing::ParseChange(action_text, fabric_text, action, fabric))) {
         ESP_LOGI(TAG, "Use: temp_share | temp_share on <fabric-index> | temp_share off <fabric-index>");
         return;
     }
@@ -474,7 +477,8 @@ static void schedule_temperature_sharing(const char *args)
     const auto err = chip::DeviceLayer::SystemLayer().ScheduleLambda([action, fabric]() {
         auto report = [action](chip::FabricIndex index) {
             bool enabled;
-            const auto result = TemperatureSharing::Apply(action, index, s_temperature_endpoint, enabled);
+            const auto result = FabricSharing::Apply(action, index, s_temperature_endpoint,
+                                                     kTemperatureClusterId, enabled);
             if (result != CHIP_NO_ERROR) {
                 ESP_LOGW(TAG, "Temperature sharing on fabric %u: %" CHIP_ERROR_FORMAT, unsigned(index), result.Format());
                 return;
@@ -482,7 +486,7 @@ static void schedule_temperature_sharing(const char *args)
             ESP_LOGI(TAG, "Temperature sharing on fabric %u: %s", unsigned(index), enabled ? "on" : "off");
         };
 
-        if (action != TemperatureSharing::Action::Status) {
+        if (action != FabricSharing::Action::Status) {
             report(fabric);
             return;
         }
@@ -799,7 +803,8 @@ static constexpr bool kAutomaticTemperatureSharing = true;
 static constexpr bool kAutomaticTemperatureSharing = false;
 #endif
 
-static TemperatureSharing::Profile s_temperature_profile;
+static FabricSharing::Profile s_temperature_profile(kTemperatureClusterId, "mmws");
+static FabricSharing::Profile s_time_profile(kTimeSyncClusterId, "time");
 
 static void app_event_cb(const ChipDeviceEvent *event, intptr_t arg)
 {
@@ -1010,17 +1015,31 @@ extern "C" void app_main()
 
     const auto profile_error = chip::DeviceLayer::SystemLayer().ScheduleLambda([]() {
         ESP_LOGI(TAG, "Automatic temperature sharing: %s", kAutomaticTemperatureSharing ? "enabled" : "disabled");
-        const auto error = s_temperature_profile.Start(s_temperature_endpoint, kAutomaticTemperatureSharing,
+        const auto temperature_error = s_temperature_profile.Start(s_temperature_endpoint, kAutomaticTemperatureSharing,
             [](chip::FabricIndex index, CHIP_ERROR result) {
                 ESP_LOGW(TAG, "Temperature sharing profile, fabric %u: %" CHIP_ERROR_FORMAT,
                          unsigned(index), result.Format());
             });
-        if (error != CHIP_NO_ERROR) {
-            ESP_LOGE(TAG, "Could not start temperature sharing profile: %" CHIP_ERROR_FORMAT, error.Format());
+        const auto time_error = s_time_profile.Start(kTimeSyncEndpoint, true,
+            [](chip::FabricIndex index, CHIP_ERROR result) {
+                ESP_LOGW(TAG, "Time sharing profile, fabric %u: %" CHIP_ERROR_FORMAT,
+                         unsigned(index), result.Format());
+            });
+
+        // Register both profiles before either can remove an entry and shift ACL indices.
+        if (temperature_error == CHIP_NO_ERROR) {
+            s_temperature_profile.ReconcileExistingFabrics();
+        } else {
+            ESP_LOGE(TAG, "Could not start temperature sharing profile: %" CHIP_ERROR_FORMAT, temperature_error.Format());
+        }
+        if (time_error == CHIP_NO_ERROR) {
+            s_time_profile.ReconcileExistingFabrics();
+        } else {
+            ESP_LOGE(TAG, "Could not start time sharing profile: %" CHIP_ERROR_FORMAT, time_error.Format());
         }
     });
     if (profile_error != CHIP_NO_ERROR) {
-        ESP_LOGE(TAG, "Could not start temperature sharing profile: %" CHIP_ERROR_FORMAT, profile_error.Format());
+        ESP_LOGE(TAG, "Could not schedule fabric sharing setup: %" CHIP_ERROR_FORMAT, profile_error.Format());
     }
 
     ABORT_APP_ON_FAILURE(init_ota_requestor(), ESP_LOGE(TAG, "Failed to initialize OTA Requestor"));
